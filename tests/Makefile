@@ -10,6 +10,8 @@ endif
 
 include ../Makefile.config
 
+export CAML_LD_LIBRARY_PATH=$(dir $(CURDIR))
+
 test:: zq.exe
 	@echo "Testing zq (native)..."
 	@if ./zq.exe | cmp -s zq.output$(WORDSIZE) - ; then echo "zq: passed"; else echo "zq: FAILED"; exit 2; fi
@@ -62,12 +64,26 @@ test:: intern.exe
 extern.data$(WORDSIZE): extern.exe
 	./extern.exe extern.data$(WORDSIZE)
 
+ifeq ($(wildcard $(STDLIBDIR)/stdlib.cmxa),)
+
+tofloat.exe: tofloat.ml setround.$(OBJSUFFIX) ../zarith.cma
+	ocamlc -custom -I .. -ccopt "-L.." zarith.cma -o tofloat.exe \
+           setround.o tofloat.ml
+
+%.exe: %.ml ../zarith.cma
+	ocamlc -I .. -ccopt "-L.." zarith.cma $(NUMS_CMA) -o $*.exe $*.ml
+
+else
+
 tofloat.exe: tofloat.ml setround.$(OBJSUFFIX) ../zarith.cmxa
 	ocamlopt -I .. -ccopt "-L.." zarith.cmxa -o tofloat.exe \
            setround.$(OBJSUFFIX) tofloat.ml
 
 %.exe: %.ml ../zarith.cmxa
 	ocamlopt -I .. -ccopt "-L.." zarith.cmxa $(NUMS_CMXA) -o $*.exe $*.ml
+
+endif
+
 %.byt: %.ml ../zarith.cma
 	ocamlc -I .. -ccopt "-L.." zarith.cma $(NUMS_CMA) -o $*.byt $*.ml
 %.$(OBJSUFFIX): %.c

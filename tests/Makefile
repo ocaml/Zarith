@@ -50,6 +50,11 @@ bench:: timings.exe
 bench:: pi.exe
 	@echo "Benchmarking pi"; time ./pi.exe 10000 > /dev/null
 
+test:: tst_div.exe tst_div.byt
+	@echo "Testing division..."
+	@./tst_div.exe
+	@ocamlrun -I .. ./tst_div.byt
+
 test:: tst_extract.exe
 	@echo "Testing extract..."
 	@if ./tst_extract.exe; then echo "tst_extract: passed"; else echo "tst_extract: FAILED"; exit 2; fi

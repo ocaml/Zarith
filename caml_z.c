@@ -1697,6 +1697,152 @@ CAMLprim value ml_z_div_rem(value arg1, value arg2)
   return ml_z_tdiv_qr(arg1, arg2);
 }
 
+/* Try to determine a one-limb quotient without computing a full remainder.
+   The dividend has as many limbs as the nonzero divisor or one more.
+   Inspired by https://github.com/python/cpython/pull/164656. */
+static int ml_z_small_quotient(const mp_limb_t *a, mp_size_t na,
+                               const mp_limb_t *b, mp_size_t nb,
+                               int outward, mp_limb_t *res)
+{
+#if !defined(ARCH_SIXTYFOUR) || defined(__SIZEOF_INT128__)
+#ifdef ARCH_SIXTYFOUR
+  typedef unsigned __int128 wide;
+#else
+  typedef uint64_t wide;
+#endif
+  mp_size_t i;
+  wide x, y = 0, q, r;
+
+  /* Drop i low limbs from both magnitudes. With B = 2^(i * Z_LIMB_BITS),
+     |a| = x*B + u and |b| = y*B + v, where 0 <= u,v < B.
+     For x = q*y + r, the difference |a| - q*|b| = r*B + u - q*v
+     is less than |b|, and strictly positive if r >= q. */
+  if (na == 1) {
+    i = 0;
+    q = a[0] / b[0];
+    r = a[0] % b[0];
+  } else {
+    i = na - 2;
+    x = ((wide)a[i+1] << Z_LIMB_BITS) | a[i];
+    y = b[i];
+    if (nb == na)
+      y |= (wide)b[i+1] << Z_LIMB_BITS;
+    else if (a[i+1] >= y)
+      return 0; /* The trial quotient needs more than one limb. */
+    q = x / y;
+    r = x % y;
+  }
+
+  /* Include one more limb while the sign is uncertain.  Since r < q
+     and q fits in a limb, both sides fit in wide. */
+  while (i > 0 && r < q) {
+    wide lhs, rhs;
+    --i;
+    lhs = (r << Z_LIMB_BITS) | a[i];
+    rhs = q * b[i];
+    if (lhs < rhs) {
+      /* With B = 2^((i+1) * Z_LIMB_BITS), the previous nonnegative
+         residual implies -q*B < |a| - q*|b| < 0.  Only a one-limb
+         divisor prefix can be smaller than q. */
+      if (nb == i + 2 && q > y) {
+        /* The estimate may be off by more than one.  For the new
+           two-limb divisor prefix d and deficit D = rhs - lhs, reduce
+           q by ceil(D/d) and continue with the residue (-D) mod d.
+           Use D-1 to avoid forming a negative or overflowing value. */
+        wide d = (y << Z_LIMB_BITS) | b[i];
+        wide delta = rhs - lhs - 1;
+        q -= 1 + delta / d;
+        r = d - 1 - delta % d;
+        continue;
+      }
+      /* Otherwise the difference exceeds -|b|, so q is one too high
+         and the corrected division is inexact. */
+      q--;
+      r = 1; /* Only nonzero matters for rounding. */
+      break;
+    }
+    r = lhs - rhs;
+  }
+
+  if (outward && r != 0) q++;
+  if (q >> Z_LIMB_BITS) return 0; /* Rounding carried into a new limb. */
+  *res = (mp_limb_t)q;
+  return 1;
+#else
+  (void)a; (void)na; (void)b; (void)nb; (void)outward; (void)res;
+  return 0;
+#endif
+}
+
+/* dir is -1 for floor, 0 for truncation and 1 for ceiling. */
+static value ml_z_quotient(value a, value b, int dir)
+{
+  Z_DECL(a); Z_DECL(b);
+  intnat sign;
+  int outward;
+  mp_limb_t quot1;
+  Z_ARG(a); Z_ARG(b);
+  if (!size_b) ml_z_raise_divide_by_zero();
+  sign = sign_a ^ sign_b;
+  outward = dir == (sign ? -1 : 1);
+  if (size_a < size_b) return Val_long(size_a && outward ? dir : 0);
+  if (size_a - size_b <= 1 &&
+      ml_z_small_quotient(ptr_a, size_a, ptr_b, size_b, outward, &quot1)) {
+    value q;
+    if (quot1 <= Z_MAX_INT || (sign && quot1 == -Z_MIN_INT))
+      return Val_long(sign ? -(intnat)quot1 : (intnat)quot1);
+    Z_MARK_SLOW;
+    q = ml_z_alloc(1);
+    Z_HEAD(q) = sign | 1;
+    Z_LIMB(q)[0] = quot1;
+    Z_CHECK(q);
+    return q;
+  }
+
+  Z_MARK_SLOW;
+  {
+    CAMLparam2(a, b);
+    CAMLlocal2(q, r);
+    /* Keep short remainders on the stack.  Only outward rounding
+       needs to inspect the remainder, and only to test for zero. */
+    enum { LOCAL_LIMBS = 8 };
+    mp_size_t size_q = size_a - size_b + 1;
+    int adjust = 0;
+    q = ml_z_alloc(size_q + outward);
+    if (size_b == 1) {
+      mp_limb_t rem;
+      Z_REFRESH(a); Z_REFRESH(b);
+      rem = mpn_divrem_1(Z_LIMB(q), 0, ptr_a, size_a, ptr_b[0]);
+      adjust = outward && rem != 0;
+    }
+    else {
+      mp_limb_t buf[LOCAL_LIMBS], *rem;
+      if (size_b <= LOCAL_LIMBS) rem = buf;
+      else {
+        r = ml_z_alloc(size_b);
+        rem = Z_LIMB(r);
+      }
+      Z_REFRESH(a); Z_REFRESH(b);
+      mpn_tdiv_qr(Z_LIMB(q), rem, 0, ptr_a, size_a, ptr_b, size_b);
+      if (outward) {
+        mp_size_t i;
+        for (i = size_b; i > 0 && !rem[i-1]; i--);
+        adjust = i != 0;
+      }
+    }
+    if (adjust) {
+      mp_limb_t carry = mpn_add_1(Z_LIMB(q), Z_LIMB(q), size_q, 1);
+      if (carry) {
+        Z_LIMB(q)[size_q] = carry;
+        size_q++;
+      }
+    }
+    q = ml_z_reduce(q, size_q, sign);
+    Z_CHECK(q);
+    CAMLreturn(q);
+  }
+}
+
 CAMLprim value ml_z_div(value arg1, value arg2)
 {
   Z_MARK_OP;
@@ -1712,9 +1858,7 @@ CAMLprim value ml_z_div(value arg1, value arg2)
     if (Z_FITS_INT(q)) return Val_long(q);
   }
 #endif
-  /* mpn_ version */
-  Z_MARK_SLOW;
-  return Field(ml_z_tdiv_qr(arg1, arg2), 0);
+  return ml_z_quotient(arg1, arg2, 0);
 }
 
 CAMLprim value ml_z_rem(value arg1, value arg2)
@@ -1737,44 +1881,6 @@ CAMLprim value ml_z_rem(value arg1, value arg2)
   return Field(ml_z_tdiv_qr(arg1, arg2), 1);
 }
 
-/* helper function for division with rounding towards +oo / -oo */
-static value ml_z_rdiv(value arg1, value arg2, intnat dir)
-{
-  CAMLparam2(arg1, arg2);
-  CAMLlocal2(q, r);
-  Z_DECL(arg1); Z_DECL(arg2);
-  Z_ARG(arg1);  Z_ARG(arg2);
-  if (!size_arg2) ml_z_raise_divide_by_zero();
-  if (size_arg1 >= size_arg2) {
-    mp_limb_t c = 0;
-    q = ml_z_alloc(size_arg1 - size_arg2 + 2);
-    r = ml_z_alloc(size_arg2);
-    Z_REFRESH(arg1); Z_REFRESH(arg2);
-    mpn_tdiv_qr(Z_LIMB(q), Z_LIMB(r), 0,
-                ptr_arg1, size_arg1, ptr_arg2, size_arg2);
-    if ((sign_arg1 ^ sign_arg2) == dir) {
-      /* outward rounding */
-      mp_size_t sz;
-      for (sz = size_arg2; sz > 0 && !Z_LIMB(r)[sz-1]; sz--);
-      if (sz) {
-        /* r != 0: needs adjustment */
-        c = mpn_add_1(Z_LIMB(q), Z_LIMB(q), size_arg1 - size_arg2 + 1, 1);
-      }
-    }
-    Z_LIMB(q)[size_arg1 - size_arg2 + 1] = c;
-    q = ml_z_reduce(q, size_arg1 - size_arg2 + 2, sign_arg1 ^ sign_arg2);
-  }
-  else {
-    if (size_arg1 && (sign_arg1 ^ sign_arg2) == dir) {
-      if (dir) q = Val_long(-1);
-      else q = Val_long(1);
-    }
-    else q = Val_long(0);
-  }
-  Z_CHECK(q);
-  CAMLreturn(q);
-}
-
 CAMLprim value ml_z_cdiv(value arg1, value arg2)
 {
   Z_MARK_OP;
@@ -1793,9 +1899,7 @@ CAMLprim value ml_z_cdiv(value arg1, value arg2)
     if (Z_FITS_INT(q)) return Val_long(q);
   }
 #endif
-  /* mpn_ version */
-  Z_MARK_SLOW;
-  return ml_z_rdiv(arg1, arg2, 0);
+  return ml_z_quotient(arg1, arg2, 1);
 }
 
 CAMLprim value ml_z_fdiv(value arg1, value arg2)
@@ -1816,9 +1920,7 @@ CAMLprim value ml_z_fdiv(value arg1, value arg2)
     if (Z_FITS_INT(q)) return Val_long(q);
   }
 #endif
-  /* mpn_ version */
-  Z_MARK_SLOW;
-  return ml_z_rdiv(arg1, arg2, Z_SIGN_MASK);
+  return ml_z_quotient(arg1, arg2, -1);
 }
 
 /* helper function for succ / pred */
